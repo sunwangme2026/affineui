@@ -32,6 +32,11 @@ else()
     set(AFFINEUI_IS_TOPLEVEL OFF)
 endif()
 
+# Repair CMake's MSVC "/showIncludes" prefix on a localized Visual Studio.
+# Without this, ninja records no header dependencies at all on e.g. a Chinese
+# or Japanese MSVC, so header edits silently fail to rebuild their includers.
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/MsvcShowIncludesPrefix.cmake)
+
 # ─── Options ─────────────────────────────────────────────────────────────────
 option(AFFINEUI_BUILD_EXAMPLES  "Build examples"               ${AFFINEUI_IS_TOPLEVEL})
 option(AFFINEUI_BUILD_TESTS     "Build tests"                  ${AFFINEUI_IS_TOPLEVEL})
@@ -402,6 +407,13 @@ if(SDL2_FOUND)
     # SDL2::SDL2 (from CONFIG) or SDL2_LIBRARIES (from FindSDL2):
     if(TARGET SDL2::SDL2)
         target_link_libraries(affineui_sdl INTERFACE SDL2::SDL2)
+        # SDL_main.h renames an example's `main` to `SDL_main`, so something
+        # has to provide the real entry point. SDL2's CONFIG package keeps
+        # that bridge in a separate SDL2main target; without it a plain
+        # `int main` example links with "unresolved external symbol main".
+        if(TARGET SDL2::SDL2main)
+            target_link_libraries(affineui_sdl INTERFACE SDL2::SDL2main)
+        endif()
     else()
         target_link_libraries(affineui_sdl INTERFACE ${SDL2_LIBRARIES})
         target_include_directories(affineui_sdl SYSTEM INTERFACE ${SDL2_INCLUDE_DIRS})
