@@ -53,6 +53,11 @@ struct BlockLayoutInput {
     int                  intrinsic_w_px; // (unused; reserved for future)
     int                  intrinsic_h_px; // explicit height; ignored when `text` is set
     int                  auto_min_w_px{0};
+    /// Table cell spans, from the `colspan` / `rowspan` attributes (1 = no
+    /// span). Only display:table-cell blocks carry anything other than the
+    /// default; the table pass reads them, the adapter ignores them.
+    std::uint16_t        col_span{1};
+    std::uint16_t        row_span{1};
     /// Index into the same `inputs` span of this block's parent block,
     /// or -1 for a top-level block (child of the synthetic root). Inputs
     /// MUST be in DFS order so every child's `parent_idx` is less than

@@ -169,6 +169,7 @@ add_subdirectory(16_decius_dender)
 add_subdirectory(17_affine_2600)
 add_subdirectory(18_virtual_list)
 add_subdirectory(19_ime_lab)
+add_subdirectory(20_table)
 
 # Manifest of every example that this configure actually produced, in
 # declaration order. build.ps1 / build.sh read it so `run <name>` always

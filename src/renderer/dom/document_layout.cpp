@@ -23,6 +23,8 @@
 #include "renderer/layout/yoga_adapter.h"
 
 #include <algorithm>
+
+
 #include <array>
 #include <atomic>
 #include <cctype>
@@ -764,74 +766,208 @@ void collect_blocks(detail::DocumentImpl& impl,
 namespace {
 
 
+// One cell's slot in a table grid: which column it starts in, and how many
+// columns / rows it covers. A cell's column is NOT its position in the row —
+// after a colspan=2 cell the next one starts two columns later, and a column
+// still covered by a rowspan from an earlier row is skipped entirely.
+struct TableCellSlot {
+    int cell;       // block index of the cell
+    int row;        // index into TableGrid::rows
+    int col;        // starting column
+    int col_span;   // >= 1
+    int row_span;   // >= 1
+};
+
+// One table's resolved grid, kept past the width pass so the geometry fixup
+// below can re-place cells that Yoga laid out as plain flex rows.
+struct TableGrid {
+    int table{0};                 // block index of the <table> block
+    int ncols{0};
+    std::vector<int> rows;        // row block indices, top to bottom
+    std::vector<TableCellSlot> cells;
+    std::vector<int> colw;        // resolved column widths, one per column
+};
+
+// Walk a table's rows and cells, assigning each cell a (row, col) slot by
+// filling an occupancy grid: cells inside a row go left to right, skipping
+// columns still covered by a rowspan from above, and each cell then covers
+// row_span x col_span slots for the rows below.
+void build_table_grid(const std::vector<detail::BlockLayoutInput>& inputs,
+                      int table,
+                      TableGrid& grid) {
+    using D = detail::ComputedStyle::Display;
+    const int n = static_cast<int>(inputs.size());
+    grid.table = table;
+    grid.rows.clear();
+    grid.cells.clear();
+    grid.colw.clear();
+
+    // Rows = TableRow children of the table, plus TableRow children of any
+    // TableRowGroup (thead/tbody/tfoot) child of the table.
+    for (int c = table + 1; c < n; ++c) {
+        const auto* cs = inputs[static_cast<std::size_t>(c)].style;
+        if (!cs || inputs[static_cast<std::size_t>(c)].parent_idx != table) {
+            continue;
+        }
+        if (cs->display == D::TableRow) {
+            grid.rows.push_back(c);
+        } else if (cs->display == D::TableRowGroup) {
+            for (int r = c + 1; r < n; ++r) {
+                if (inputs[static_cast<std::size_t>(r)].parent_idx == c &&
+                    inputs[static_cast<std::size_t>(r)].style &&
+                    inputs[static_cast<std::size_t>(r)].style->display ==
+                        D::TableRow) {
+                    grid.rows.push_back(r);
+                }
+            }
+        }
+    }
+
+    const int nrows = static_cast<int>(grid.rows.size());
+    std::vector<std::vector<char>> occupied(static_cast<std::size_t>(nrows));
+    auto occupy = [&](int r, int c) {
+        if (r < 0 || r >= nrows || c < 0) return;
+        auto& row = occupied[static_cast<std::size_t>(r)];
+        if (static_cast<int>(row.size()) <= c) {
+            row.resize(static_cast<std::size_t>(c) + 1, 0);
+        }
+        row[static_cast<std::size_t>(c)] = 1;
+    };
+    auto is_occupied = [&](int r, int c) {
+        if (r < 0 || r >= nrows) return false;
+        const auto& row = occupied[static_cast<std::size_t>(r)];
+        return c < static_cast<int>(row.size()) &&
+               row[static_cast<std::size_t>(c)] != 0;
+    };
+
+    int ncols = 0;
+    for (int ri = 0; ri < nrows; ++ri) {
+        const int row = grid.rows[static_cast<std::size_t>(ri)];
+        int col = 0;
+        for (int c = row + 1; c < n; ++c) {
+            if (inputs[static_cast<std::size_t>(c)].parent_idx != row) continue;
+            const auto* cs = inputs[static_cast<std::size_t>(c)].style;
+            if (!cs || cs->display != D::TableCell) continue;
+            while (is_occupied(ri, col)) ++col;
+            const int span_c =
+                std::max(1, static_cast<int>(inputs[static_cast<std::size_t>(c)]
+                                                 .col_span));
+            const int span_r =
+                std::max(1, static_cast<int>(inputs[static_cast<std::size_t>(c)]
+                                                 .row_span));
+            grid.cells.push_back(TableCellSlot{c, ri, col, span_c, span_r});
+            for (int rr = ri; rr < std::min(nrows, ri + span_r); ++rr) {
+                for (int cc = col; cc < col + span_c; ++cc) occupy(rr, cc);
+            }
+            col += span_c;
+            if (col > ncols) ncols = col;
+        }
+    }
+    grid.ncols = ncols;
+}
+
+// Move `root` and every descendant by `dx`. Every rect in `out` is
+// document-absolute, so a cell that has to sit one column further right must
+// take its text along. Inputs are in DFS order, so the subtree is the run of
+// following blocks whose parent chain reaches `root`.
+void shift_block_subtree(std::vector<Rect>& out,
+                         std::vector<RectF>& out_f,
+                         const std::vector<detail::BlockLayoutInput>& inputs,
+                         int root,
+                         int dx) {
+    if (dx == 0) return;
+    const int n = static_cast<int>(inputs.size());
+    for (int i = root; i < n; ++i) {
+        bool inside = false;
+        for (int p = i; p >= 0; p = inputs[static_cast<std::size_t>(p)].parent_idx) {
+            if (p == root) { inside = true; break; }
+        }
+        if (!inside) {
+            // DFS order: once past the subtree, nothing later can reach it.
+            if (i > root) break;
+            continue;
+        }
+        out[static_cast<std::size_t>(i)].x += dx;
+        out_f[static_cast<std::size_t>(i)].x += static_cast<float>(dx);
+    }
+}
+
 // Resolve table column widths so cells in the same column line up across
 // rows, then pin each cell's content width via intrinsic_w_px. Runs on the
-// *natural* (first-pass) layout: `natural[i].w` is the width Yoga gave
-// block i with cells free to size to content. Returns true if any table
-// was found, so the caller re-runs layout with the pinned widths.
+// *natural* (first-pass) layout: `natural[i].w` is the width Yoga gave block i
+// with cells free to size to content. Returns true if any table was found, so
+// the caller re-runs layout with the pinned widths.
 //
-// Scope: no rowspan/colspan (column index = a cell's position in its row);
-// border-collapse is approximated (each cell keeps its own borders). Both
-// match what the current corpus needs; widen later if a test requires it.
+// Column widths come from cells that span exactly one column; a colspan cell
+// then widens the columns it covers if its natural width does not fit. The
+// resolved grids are handed back to the caller because Yoga, running the
+// second pass, still treats a table row as a plain flex row — it has no idea
+// that a cell must start in column N — so fix_table_cell_geometry re-places
+// every cell on its column afterwards and stretches rowspan cells down.
+//
+// Border-collapse is still approximated (each cell keeps its own borders);
+// that matches what the corpus needs and is orthogonal to spans.
 bool assign_table_column_widths(std::vector<detail::BlockLayoutInput>& inputs,
-                                const std::vector<Rect>& natural) {
+                                const std::vector<Rect>& natural,
+                                std::vector<TableGrid>& grids) {
     using D = detail::ComputedStyle::Display;
     const int n = static_cast<int>(inputs.size());
     bool found = false;
 
+
     for (int t = 0; t < n; ++t) {
-        if (!inputs[t].style || inputs[t].style->display != D::Table) continue;
+        const auto* ts_style = inputs[static_cast<std::size_t>(t)].style;
+        if (!ts_style || ts_style->display != D::Table) continue;
         found = true;
 
-        // Rows = TableRow children of the table, plus TableRow children of
-        // any TableRowGroup (thead/tbody/tfoot) child of the table.
-        std::vector<int> rows;
-        for (int c = t + 1; c < n; ++c) {
-            const auto* cs = inputs[c].style;
-            if (!cs || inputs[c].parent_idx != t) continue;
-            if (cs->display == D::TableRow) {
-                rows.push_back(c);
-            } else if (cs->display == D::TableRowGroup) {
-                for (int r = c + 1; r < n; ++r) {
-                    if (inputs[r].parent_idx == c && inputs[r].style &&
-                        inputs[r].style->display == D::TableRow) {
-                        rows.push_back(r);
-                    }
-                }
-            }
-        }
-        if (rows.empty()) continue;
+        TableGrid grid;
+        build_table_grid(inputs, t, grid);
+        if (grid.cells.empty() || grid.ncols == 0) continue;
 
-        // Per-column width = widest natural cell in that column. Collect the
-        // cells per row so we can pin them after.
-        std::vector<int> colw;
-        std::vector<std::vector<int>> row_cells;
-        row_cells.reserve(rows.size());
-        for (int r : rows) {
-            std::vector<int> cells;
-            for (int c = r + 1; c < n; ++c) {
-                if (inputs[c].parent_idx == r && inputs[c].style &&
-                    inputs[c].style->display == D::TableCell) {
-                    cells.push_back(c);
-                }
+        // Base widths: only cells that span one column define them.
+        std::vector<int> colw(static_cast<std::size_t>(grid.ncols), 0);
+        for (const auto& slot : grid.cells) {
+            if (slot.col_span != 1) continue;
+            const int w =
+                natural[static_cast<std::size_t>(slot.cell)].w;
+            if (w > colw[static_cast<std::size_t>(slot.col)]) {
+                colw[static_cast<std::size_t>(slot.col)] = w;
             }
-            for (std::size_t j = 0; j < cells.size(); ++j) {
-                const int w = natural[static_cast<std::size_t>(cells[j])].w;
-                if (j >= colw.size()) colw.resize(j + 1, 0);
-                if (w > colw[j]) colw[j] = w;
-            }
-            row_cells.push_back(std::move(cells));
         }
-        const int ncols = static_cast<int>(colw.size());
-        if (ncols == 0) continue;
+
+        // A colspan cell that does not fit widens the columns it covers,
+        // proportionally to what those columns already hold (equal split
+        // when they are all empty, e.g. a row of nothing but colspan cells).
+        for (const auto& slot : grid.cells) {
+            if (slot.col_span <= 1) continue;
+            int have = 0;
+            for (int k = 0; k < slot.col_span; ++k) {
+                have += colw[static_cast<std::size_t>(slot.col + k)];
+            }
+            const int need =
+                natural[static_cast<std::size_t>(slot.cell)].w;
+            if (need <= have) continue;
+            const int deficit = need - have;
+            int given = 0;
+            for (int k = 0; k < slot.col_span; ++k) {
+                const int c = slot.col + k;
+                const int add = have > 0
+                    ? static_cast<int>(static_cast<long long>(deficit) *
+                                       colw[static_cast<std::size_t>(c)] / have)
+                    : deficit / slot.col_span;
+                colw[static_cast<std::size_t>(c)] += add;
+                given += add;
+            }
+            colw[static_cast<std::size_t>(slot.col + slot.col_span - 1)] +=
+                deficit - given;
+        }
 
         // Scale columns to fill the table's resolved content width
         // (proportional to their natural widths). Using the first-pass
-        // laid-out table width (natural[t].w) handles every case
-        // uniformly: explicit px, percentage (e.g. Bootstrap's
-        // width:100%), and auto (where it equals the natural content sum,
-        // so the scale is a no-op).
-        const auto& tcs = *inputs[t].style;
+        // laid-out table width (natural[t].w) handles every case uniformly:
+        // explicit px, percentage (e.g. Bootstrap's width:100%), and auto
+        // (where it equals the natural content sum, so the scale is a no-op).
+        const auto& tcs = *inputs[static_cast<std::size_t>(t)].style;
         const int table_w = natural[static_cast<std::size_t>(t)].w
                           - tcs.padding_left - tcs.padding_right
                           - tcs.used_border_left() - tcs.used_border_right();
@@ -839,37 +975,97 @@ bool assign_table_column_widths(std::vector<detail::BlockLayoutInput>& inputs,
         for (int w : colw) sum += w;
         if (table_w > 0 && sum > 0) {
             int assigned = 0;
-            for (int j = 0; j < ncols; ++j) {
-                colw[j] = static_cast<int>(
-                    static_cast<long long>(table_w) * colw[j] / sum);
-                assigned += colw[j];
+            for (int j = 0; j < grid.ncols; ++j) {
+                colw[static_cast<std::size_t>(j)] = static_cast<int>(
+                    static_cast<long long>(table_w) *
+                    colw[static_cast<std::size_t>(j)] / sum);
+                assigned += colw[static_cast<std::size_t>(j)];
             }
-            colw[static_cast<std::size_t>(ncols - 1)] += table_w - assigned;
+            colw[static_cast<std::size_t>(grid.ncols - 1)] += table_w - assigned;
         }
 
-        // Pin each cell so its border box equals the column width and the
-        // columns line up. intrinsic_w_px feeds YGNodeStyleSetWidth, whose
-        // meaning depends on the cell's box-sizing:
-        //   border-box (Bootstrap's `*{box-sizing:border-box}`): the width
-        //     IS the border box â€” pin colw[j] directly. (Subtracting
-        //     padding+border here is the bug that left every cell ~18px too
-        //     narrow, summing to a phantom empty column on the table's right.)
-        //   content-box: Yoga adds padding+border back â€” pin the content box.
+        // Pin each cell so its border box equals the columns it covers.
+        // intrinsic_w_px feeds YGNodeStyleSetWidth, whose meaning depends on
+        // the cell's box-sizing:
+        //   border-box (Bootstrap's `*{box-sizing:border-box}`): the width IS
+        //     the border box — pin the column sum directly.
+        //   content-box: Yoga adds padding+border back — pin the content box.
         using BoxSizing = detail::ComputedStyle::BoxSizing;
-        for (const auto& cells : row_cells) {
-            for (std::size_t j = 0; j < cells.size(); ++j) {
-                const auto& ccs = *inputs[static_cast<std::size_t>(cells[j])].style;
-                int w = (ccs.box_sizing == BoxSizing::BorderBox)
-                    ? colw[j]
-                    : colw[j] - ccs.padding_left - ccs.padding_right
-                              - ccs.used_border_left() - ccs.used_border_right();
-                if (w < 0) w = 0;
-                inputs[static_cast<std::size_t>(cells[j])].intrinsic_w_px = w;
+        for (const auto& slot : grid.cells) {
+            int span_w = 0;
+            for (int k = 0; k < slot.col_span; ++k) {
+                span_w += colw[static_cast<std::size_t>(slot.col + k)];
             }
+            const auto& ccs =
+                *inputs[static_cast<std::size_t>(slot.cell)].style;
+            int w = (ccs.box_sizing == BoxSizing::BorderBox)
+                ? span_w
+                : span_w - ccs.padding_left - ccs.padding_right
+                          - ccs.used_border_left() - ccs.used_border_right();
+            if (w < 0) w = 0;
+            inputs[static_cast<std::size_t>(slot.cell)].intrinsic_w_px = w;
         }
+
+        grid.colw = std::move(colw);
+        grids.push_back(std::move(grid));
     }
     return found;
 }
+
+// Second half of the table pass: after the final layout run, put every cell
+// on its column (Yoga spaced them by document order inside the row) and
+// stretch rowspan cells over the rows they cover. Only x/width/y/height of
+// cell boxes change; descendants move with their cell via shift_block_subtree
+// and are otherwise untouched, so text wrapping computed at the pinned width
+// stays valid.
+void fix_table_cell_geometry(const std::vector<TableGrid>& grids,
+                             const std::vector<detail::BlockLayoutInput>& inputs,
+                             std::vector<Rect>& out,
+                             std::vector<RectF>& out_f) {
+    for (const auto& grid : grids) {
+        const auto& ts = *inputs[static_cast<std::size_t>(grid.table)].style;
+        const Rect table_r = out[static_cast<std::size_t>(grid.table)];
+
+        // Column edges, in document x.
+        std::vector<int> colx(static_cast<std::size_t>(grid.ncols) + 1, 0);
+        colx[0] = table_r.x + ts.padding_left + ts.used_border_left();
+        for (int c = 0; c < grid.ncols; ++c) {
+            colx[static_cast<std::size_t>(c) + 1] =
+                colx[static_cast<std::size_t>(c)] +
+                grid.colw[static_cast<std::size_t>(c)];
+        }
+
+        for (const auto& slot : grid.cells) {
+            const auto ci = static_cast<std::size_t>(slot.cell);
+            const int target_x = colx[static_cast<std::size_t>(slot.col)];
+            const int target_w =
+                colx[static_cast<std::size_t>(slot.col + slot.col_span)] -
+                target_x;
+            shift_block_subtree(out, out_f, inputs, slot.cell,
+                                target_x - out[ci].x);
+            out[ci].w = target_w;
+            out_f[ci].w = static_cast<float>(target_w);
+
+            if (slot.row_span > 1) {
+                const int last_row = std::min(
+                    static_cast<int>(grid.rows.size()), slot.row + slot.row_span) - 1;
+                const int first =
+                    grid.rows[static_cast<std::size_t>(slot.row)];
+                const int last = grid.rows[static_cast<std::size_t>(last_row)];
+                const int y0 = out[static_cast<std::size_t>(first)].y;
+                const int y1 = out[static_cast<std::size_t>(last)].y +
+                               out[static_cast<std::size_t>(last)].h;
+                if (y1 > y0) {
+                    out[ci].y = y0;
+                    out[ci].h = y1 - y0;
+                    out_f[ci].y = static_cast<float>(y0);
+                    out_f[ci].h = static_cast<float>(y1 - y0);
+                }
+            }
+        }
+    }
+}
+
 
 #endif  // !AFFINEUI_STUB_BUILD
 
@@ -1114,6 +1310,14 @@ void Document::layout(int viewport_width, int viewport_height,
             b.parent_idx >= 0 &&
             impl_->blocks[static_cast<std::size_t>(b.parent_idx)].synthetic;
         in.baseline_px    = block_baselines[bi];
+        if (cs.display == detail::ComputedStyle::Display::TableCell) {
+            // Spans are table-layout input only; the cascade does not know
+            // them, so they are read straight off the collected attributes.
+            in.col_span = static_cast<std::uint16_t>(
+                detail::block_attr_int(b, "colspan", 1, 1, 1000));
+            in.row_span = static_cast<std::uint16_t>(
+                detail::block_attr_int(b, "rowspan", 1, 1, 1000));
+        }
         if ((cs.display == detail::ComputedStyle::Display::Grid ||
              cs.display == detail::ComputedStyle::Display::InlineGrid) &&
             b.grid_column_count > 0) {
@@ -1347,11 +1551,15 @@ void Document::layout(int viewport_width, int viewport_height,
     // natural cell widths from the pass above, resolve one width per
     // column (the widest cell, scaled to any explicit table width), pin
     // every cell to it via intrinsic_w_px, and re-run layout so columns
-    // align. No-op (returns false) when the document has no tables.
-    if (assign_table_column_widths(inputs, out)) {
+    // align. The resolved grids then re-place cells on their columns,
+    // because a colspan/rowspan cell does not sit at "its position in the
+    // row". No-op (returns false) when the document has no tables.
+    std::vector<TableGrid> table_grids;
+    if (assign_table_column_widths(inputs, out, table_grids)) {
         detail::layout_blocks_with_yoga(
             inner_w, viewport_height, inputs, out, measurer, out_f,
             &impl_->root_style.computed);
+        fix_table_cell_geometry(table_grids, inputs, out, out_f);
     }
 
     for (std::size_t i = 0; i < impl_->blocks.size(); ++i) {
